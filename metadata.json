@@ -1,0 +1,6 @@
+{
+  "name": "FLIPSHIFT — M1 Greybox Prototype",
+  "description": "Milestone 1 greybox movement and Havok character controller validation prototype for FLIPSHIFT, a third-person 3D platform survival game.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
