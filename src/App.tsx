@@ -49,7 +49,18 @@ const INITIAL_HUD: HudSnapshot = {
   medal: 'gold',
   worldPercentile: 10,
   playerRank: 1,
+  totalRacers: 4,
   ghostStandings: [],
+  ghostMarkers: [],
+  sectorSplit: null,
+  overtakeCue: null,
+  slipstreamActive: false,
+  slipstreamRival: null,
+  speedBoostActive: false,
+  meltdownWallDistance: 99,
+  pbSeconds: null,
+  pbGhostEnabled: true,
+  newPb: false,
 };
 
 export default function App() {
@@ -83,6 +94,7 @@ export default function App() {
   const handleTriggerRotate = useCallback(() => gameRef.current?.triggerPlatformRotation(), []);
   const handleRunCycleTest = useCallback(() => gameRef.current?.runTenCycleResetTest(), []);
   const handleToggleMute = useCallback(() => gameRef.current?.toggleMute(), []);
+  const handleTogglePbGhost = useCallback(() => gameRef.current?.togglePbGhost(), []);
   const handleTouchMove = useCallback(
     (x: number, y: number) => gameRef.current?.setTouchMove(x, y),
     [],
@@ -112,6 +124,7 @@ export default function App() {
         onTriggerRotate={handleTriggerRotate}
         onRunCycleTest={handleRunCycleTest}
         onToggleMute={handleToggleMute}
+        onTogglePbGhost={handleTogglePbGhost}
         onTouchMove={handleTouchMove}
         onTouchJump={handleTouchJump}
       />

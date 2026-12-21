@@ -67,9 +67,15 @@ export class DemoPilot {
       moveY = 1;
       moveX = this.centerSteer(x, 0.25);
     } else if (z < 84) {
-      // 3. Heat Vent Corridor: counter-steer wind bursts toward center lane
+      // 3. Heat Vent Canyon: follow downhill drop -> banked curve apex (+2.6 at z=70) -> climb out
       moveY = 1;
-      moveX = this.centerSteer(x, 0.9);
+      let targetX = 0;
+      if (z >= 64 && z < 70) {
+        targetX = ((z - 64) / 6) * 2.6;
+      } else if (z >= 70 && z < 76) {
+        targetX = ((76 - z) / 6) * 2.6;
+      }
+      moveX = this.centerSteer(x - targetX, 0.9);
     } else if (z < 127.3) {
       // 4. First Flip Chamber
       if (this.sawFirstCatch) {

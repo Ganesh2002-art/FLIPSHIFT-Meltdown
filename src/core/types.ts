@@ -104,18 +104,55 @@ export interface HudSnapshot {
   medal: MedalTier;
   worldPercentile: number;
   playerRank: number;
+  totalRacers: number;
   ghostStandings: GhostStanding[];
+  ghostMarkers: GhostMarker[];
+  sectorSplit: SectorSplitSnapshot | null;
+  overtakeCue: OvertakeCueSnapshot | null;
+  slipstreamActive: boolean;
+  slipstreamRival: string | null;
+  speedBoostActive: boolean;
+  meltdownWallDistance: number;
+  pbSeconds: number | null;
+  pbGhostEnabled: boolean;
+  newPb: boolean;
 }
 
 export type MedalTier = 'gold' | 'silver' | 'bronze';
 
+export interface SectorSplitSnapshot {
+  sectorLabel: string;
+  deltaSeconds: number;
+  referenceLabel: string;
+  ahead: boolean;
+}
+
+export interface OvertakeCueSnapshot {
+  rivalName: string;
+  passed: boolean;
+}
+
 export interface GhostStanding {
+  id: string;
   name: string;
   countryCode: string;
   finishSeconds: number;
   progress: number;
   finished: boolean;
   colorHex: string;
+  isPb?: boolean;
+}
+
+export interface GhostMarker {
+  id: string;
+  name: string;
+  colorHex: string;
+  /** Viewport-normalized edge position [0..1] */
+  x: number;
+  y: number;
+  /** Arrow rotation in degrees (0 = right, -90 = up, 90 = down, 180 = left) */
+  angleDeg: number;
+  distanceMeters: number;
 }
 
 export interface SimdCheckResult {

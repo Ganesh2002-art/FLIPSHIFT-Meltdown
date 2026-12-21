@@ -48,10 +48,16 @@ export class CameraController {
   private readonly baseFov = M1_CONFIG.camera.fovRadians;
   private currentBaseFov: number = M1_CONFIG.camera.fovRadians;
   private fovPunch = 0;
+  private speedFovOffset = 0;
+  private strafeRoll = 0;
   private shakeTimer = 0;
+  private shakeDuration = 0.36;
+  private shakeAmplitude = 0;
   private shakeElapsed = 0;
   private readonly tmpShakeOffset = new Vector3();
   private readonly tmpShakeTarget = new Vector3();
+  private readonly tmpCamRight = new Vector3();
+  private readonly tmpRolledUp = new Vector3(0, 1, 0);
 
   constructor(scene: Scene, colliders: AbstractMesh[]) {
     this.scene = scene;
@@ -86,9 +92,27 @@ export class CameraController {
   }
 
   public triggerFlipJuice(): void {
-    this.fovPunch = 0.13;
-    this.shakeTimer = 0.36;
+    this.fovPunch = 0.14;
+    this.shakeDuration = 0.32;
+    this.shakeTimer = 0.32;
+    this.shakeAmplitude = 0.2;
     this.shakeElapsed = 0;
+  }
+
+  public triggerLandingShake(intensity: number): void {
+    const clamped = Math.max(0, Math.min(1, intensity));
+    if (clamped < 0.08) return;
+    const amp = 0.04 + 0.15 * clamped;
+    const currentRemainingAmp =
+      this.shakeTimer > 0
+        ? this.shakeAmplitude * Math.pow(this.shakeTimer / Math.max(0.01, this.shakeDuration), 2)
+        : 0;
+    if (amp >= currentRemainingAmp) {
+      this.shakeDuration = 0.14 + 0.12 * clamped;
+      this.shakeTimer = this.shakeDuration;
+      this.shakeAmplitude = amp;
+      this.shakeElapsed = 0;
+    }
   }
 
   public update(
@@ -99,6 +123,7 @@ export class CameraController {
     input: InputSnapshot,
     worldUpQuat: Quaternion,
     freezeAutoAlign = false,
+    playerSpeed = 0,
   ): void {
     const cfg = M1_CONFIG.camera;
 
@@ -220,30 +245,53 @@ export class CameraController {
       Vector3.LerpToRef(this.smoothedPosition, this.desiredPosition, posT, this.smoothedPosition);
     }
 
-    // Apply exponential FOV punch decay on world flip
+    // Apply exponential FOV punch decay on world flip + sprint speed FOV kick
     if (this.fovPunch > 0.0005) {
-      this.fovPunch *= Math.exp(-5.5 * dt);
+      this.fovPunch *= Math.exp(-6.2 * dt);
     } else {
       this.fovPunch = 0;
     }
-    this.camera.fov = this.currentBaseFov + this.fovPunch;
+    const speedRatio = Math.min(1.25, Math.max(0, playerSpeed / M1_CONFIG.player.maxRunSpeed));
+    const targetSpeedFov = speedRatio > 0.2 ? (speedRatio - 0.2) * 0.088 : 0;
+    const speedFovRate = targetSpeedFov > this.speedFovOffset ? 5.5 : 4.0;
+    this.speedFovOffset += (targetSpeedFov - this.speedFovOffset) * (1 - Math.exp(-speedFovRate * dt));
+    this.camera.fov = this.currentBaseFov + this.fovPunch + this.speedFovOffset;
 
-    // Apply subtle damped screen-shake offset on world flip
+    // Subtle strafe roll banking around the active look axis
+    const targetRoll = freezeAutoAlign ? 0 : -input.moveX * 0.028 * Math.min(1, speedRatio + 0.25);
+    this.strafeRoll += (targetRoll - this.strafeRoll) * (1 - Math.exp(-8.5 * dt));
+    if (Math.abs(this.strafeRoll) > 0.0005) {
+      this.getForwardWorld(this.worldForward);
+      Vector3.CrossToRef(this.smoothedUp, this.worldForward, this.tmpCamRight);
+      this.tmpCamRight.normalize();
+      const sinR = Math.sin(this.strafeRoll);
+      const cosR = Math.cos(this.strafeRoll);
+      this.tmpRolledUp.set(
+        this.smoothedUp.x * cosR + this.tmpCamRight.x * sinR,
+        this.smoothedUp.y * cosR + this.tmpCamRight.y * sinR,
+        this.smoothedUp.z * cosR + this.tmpCamRight.z * sinR,
+      );
+      this.tmpRolledUp.normalize();
+    } else {
+      this.tmpRolledUp.copyFrom(this.smoothedUp);
+    }
+
+    // Apply damped screen-shake offset for world flips and velocity-scaled landings
     this.tmpShakeOffset.set(0, 0, 0);
     if (this.shakeTimer > 0) {
       this.shakeTimer = Math.max(0, this.shakeTimer - dt);
       this.shakeElapsed += dt;
-      const env = this.shakeTimer / 0.36;
-      const amp = 0.18 * env * env;
+      const env = this.shakeTimer / Math.max(0.01, this.shakeDuration);
+      const amp = this.shakeAmplitude * env * env;
       this.tmpShakeOffset.set(
-        Math.sin(this.shakeElapsed * 52) * amp,
-        Math.cos(this.shakeElapsed * 44) * amp * 0.85,
-        Math.sin(this.shakeElapsed * 37) * amp * 0.4,
+        Math.sin(this.shakeElapsed * 56) * amp * 0.85,
+        Math.cos(this.shakeElapsed * 48) * amp,
+        Math.sin(this.shakeElapsed * 39) * amp * 0.35,
       );
     }
 
     this.camera.position.copyFrom(this.smoothedPosition).addInPlace(this.tmpShakeOffset);
-    this.camera.upVector.copyFrom(this.smoothedUp);
+    this.camera.upVector.copyFrom(this.tmpRolledUp);
     this.tmpShakeTarget.copyFrom(this.smoothedTarget).addInPlace(this.tmpShakeOffset);
     this.camera.setTarget(this.tmpShakeTarget);
   }
@@ -272,7 +320,11 @@ export class CameraController {
     this.smoothedUp.set(0, 1, 0);
     this.initialized = false;
     this.fovPunch = 0;
+    this.speedFovOffset = 0;
+    this.strafeRoll = 0;
     this.shakeTimer = 0;
+    this.shakeDuration = 0.36;
+    this.shakeAmplitude = 0;
     this.shakeElapsed = 0;
     this.camera.fov = this.currentBaseFov;
 

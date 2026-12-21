@@ -2,6 +2,7 @@ import { Color3 } from '@babylonjs/core/Maths/math.color';
 import { Quaternion, Vector3 } from '@babylonjs/core/Maths/math.vector';
 import { StandardMaterial } from '@babylonjs/core/Materials/standardMaterial';
 import type { AbstractMesh } from '@babylonjs/core/Meshes/abstractMesh';
+import { Mesh } from '@babylonjs/core/Meshes/mesh';
 import { MeshBuilder } from '@babylonjs/core/Meshes/meshBuilder';
 import { TransformNode } from '@babylonjs/core/Meshes/transformNode';
 import type { Scene } from '@babylonjs/core/scene';
@@ -10,9 +11,12 @@ import type { InputSnapshot, SupportKind, WorldBounds } from '../core/types';
 import type { ICharacterController } from './ICharacterController';
 import { buildSHIFTlingModel, type SHIFTlingModelResult } from './SHIFTlingModel';
 
-interface TrailDot {
+const PLAYER_TRAIL_SEGMENTS = 14;
+const PLAYER_TRAIL_INTERVAL = 0.032;
+
+interface LandingSpark {
   mesh: AbstractMesh;
-  mat: StandardMaterial;
+  vel: Vector3;
   age: number;
   life: number;
   active: boolean;
@@ -22,6 +26,7 @@ export interface PlayerStepResult {
   fellOut: boolean;
   landed: boolean;
   jumped: boolean;
+  landingIntensity: number;
 }
 
 /**
@@ -59,9 +64,14 @@ export class PlayerController {
   private jumpBufferTimer = 0;
   private squashTimer = 0;
   private stretchTimer = 0;
+  private lastLandingIntensity = 0;
   private polarityBlend = 0;
+  private visualLeanPitch = 0;
+  private visualBankRoll = 0;
+  private visualTuckAmount = 0;
+  private stridePhase = 0;
   private trailSpawnTimer = 0;
-  private trailCursor = 0;
+  private trailActive = false;
   private currentSpeed = 0;
   private currentVerticalSpeed = 0;
   private hasMoveIntent = false;
@@ -69,11 +79,25 @@ export class PlayerController {
   private pendingExternalPushVel = new Vector3();
 
   private readonly model: SHIFTlingModelResult;
-  private readonly trailPool: TrailDot[] = [];
+  private readonly trailMat: StandardMaterial;
+  private readonly trailRibbon: Mesh;
+  private readonly trailPoints: Vector3[] = [];
+  private readonly trailUps: Vector3[] = [];
+  private readonly trailLeft: Vector3[] = [];
+  private readonly trailRight: Vector3[] = [];
+  private readonly sparkPool: LandingSpark[] = [];
+  private readonly sparkMat: StandardMaterial;
+  private readonly contactRing: AbstractMesh;
+  private readonly contactRingMat: StandardMaterial;
   private readonly materials: StandardMaterial[] = [];
   private readonly trailCyan = new Color3(0.14, 0.92, 1.0);
   private readonly trailCoral = new Color3(1.0, 0.36, 0.25);
   private readonly tmpTrailColor = new Color3(0.14, 0.92, 1.0);
+  private readonly tmpTrailDir = new Vector3();
+  private readonly tmpTrailSide = new Vector3();
+  private readonly tmpSparkTangentA = new Vector3();
+  private readonly tmpSparkTangentB = new Vector3();
+  private readonly tmpSparkLook = new Vector3();
 
   constructor(scene: Scene, controller: ICharacterController) {
     this.controller = controller;
@@ -91,24 +115,78 @@ export class PlayerController {
     this.model = buildSHIFTlingModel(scene, this.visualPivot);
     this.materials.push(...this.model.materials);
 
-    // Lightweight pooled motion trail (12 fading glowing orbs, zero per-frame allocations)
+    // Single shared-material tapered ribbon trail (1 draw call, zero per-frame allocations)
+    this.trailMat = new StandardMaterial('shiftling_trail_shared_mat', scene);
+    this.trailMat.emissiveColor = this.trailCyan.clone();
+    this.trailMat.diffuseColor = this.trailCyan.clone();
+    this.trailMat.disableLighting = true;
+    this.trailMat.backFaceCulling = false;
+    this.trailMat.alpha = 0.44;
+    this.materials.push(this.trailMat);
+
+    for (let i = 0; i < PLAYER_TRAIL_SEGMENTS; i++) {
+      this.trailPoints.push(this.spawnPosition.clone());
+      this.trailUps.push(new Vector3(0, 1, 0));
+      this.trailLeft.push(new Vector3(this.spawnPosition.x - 0.18, this.spawnPosition.y, this.spawnPosition.z));
+      this.trailRight.push(new Vector3(this.spawnPosition.x + 0.18, this.spawnPosition.y, this.spawnPosition.z));
+    }
+
+    this.trailRibbon = MeshBuilder.CreateRibbon(
+      'shiftling_trail_ribbon',
+      {
+        pathArray: [this.trailLeft, this.trailRight],
+        updatable: true,
+        sideOrientation: Mesh.DOUBLESIDE,
+      },
+      scene,
+    );
+    this.trailRibbon.material = this.trailMat;
+    this.trailRibbon.isPickable = false;
+    this.trailRibbon.receiveShadows = false;
+    this.trailRibbon.setEnabled(false);
+
+    // Lightweight pooled landing sparks sharing a single emissive material
+    this.sparkMat = new StandardMaterial('shiftling_landing_spark_mat', scene);
+    this.sparkMat.emissiveColor = this.trailCyan.clone();
+    this.sparkMat.diffuseColor = this.trailCyan.clone();
+    this.sparkMat.disableLighting = true;
+    this.sparkMat.alpha = 0.9;
+    this.materials.push(this.sparkMat);
+
     for (let i = 0; i < 12; i++) {
-      const mat = new StandardMaterial(`shiftling_trail_mat_${i}`, scene);
-      mat.emissiveColor = new Color3(0.14, 0.92, 1.0);
-      mat.diffuseColor = new Color3(0.14, 0.92, 1.0);
-      mat.disableLighting = true;
-      mat.alpha = 0;
-      const mesh = MeshBuilder.CreateSphere(
-        `shiftling_trail_${i}`,
-        { diameter: 0.44, segments: 6 },
+      const mesh = MeshBuilder.CreateBox(
+        `shiftling_spark_${i}`,
+        { width: 0.09, height: 0.09, depth: 0.22 },
         scene,
       );
-      mesh.material = mat;
+      mesh.material = this.sparkMat;
       mesh.isPickable = false;
       mesh.receiveShadows = false;
       mesh.setEnabled(false);
-      this.trailPool.push({ mesh, mat, age: 0, life: 0.36, active: false });
+      this.sparkPool.push({ mesh, vel: new Vector3(), age: 0, life: 0.28, active: false });
     }
+
+    // Lightweight grounded contact ring (single shared material; hides cleanly over gaps/air)
+    this.contactRingMat = new StandardMaterial('shiftling_contact_ring_mat', scene);
+    this.contactRingMat.emissiveColor = this.trailCyan.clone();
+    this.contactRingMat.diffuseColor = this.trailCyan.clone();
+    this.contactRingMat.disableLighting = true;
+    this.contactRingMat.backFaceCulling = false;
+    this.contactRingMat.alpha = 0.78;
+    this.materials.push(this.contactRingMat);
+
+    this.contactRing = MeshBuilder.CreateTorus(
+      'shiftling_contact_ring',
+      { diameter: 1.06, thickness: 0.085, tessellation: 24 },
+      scene,
+    );
+    this.contactRing.parent = this.rootNode;
+    this.contactRing.position.set(0, -(this.controller.capsuleHeight * 0.5) + 0.045, 0);
+    this.contactRing.scaling.set(1, 0.12, 1);
+    this.contactRing.material = this.contactRingMat;
+    this.contactRing.isPickable = false;
+    this.contactRing.receiveShadows = false;
+    this.contactRing.setEnabled(false);
 
     this.syncVisualPosition();
   }
@@ -154,6 +232,7 @@ export class PlayerController {
     worldUp: Vector3,
     forceCapsuleRebuild = false,
     bounds?: WorldBounds,
+    speedMultiplier = 1,
   ): PlayerStepResult {
     const cfg = M1_CONFIG.player;
 
@@ -220,8 +299,13 @@ export class PlayerController {
     }
 
     // Decompose current world velocity into vertical (along worldUp) + planar tangent
+    // Capture vertical impact speed BEFORE ground clamping and integrate() zero it.
     this.controller.getVelocity(this.tmpVel);
     let upSpeed = Vector3.Dot(this.tmpVel, this.currentUp);
+    const impactDownSpeed = landed ? Math.max(0, -upSpeed) : 0;
+    const landingIntensity = landed
+      ? Math.min(1, Math.max(0, (impactDownSpeed - 1.5) / 13.5))
+      : 0;
     this.tmpPlanarVel.set(
       this.tmpVel.x - this.currentUp.x * upSpeed,
       this.tmpVel.y - this.currentUp.y * upSpeed,
@@ -229,7 +313,9 @@ export class PlayerController {
     );
 
     if (this.hasMoveIntent) {
-      this.tmpTargetPlanarVel.copyFrom(this.tmpDesiredDir).scaleInPlace(cfg.maxRunSpeed * inputMag);
+      this.tmpTargetPlanarVel
+        .copyFrom(this.tmpDesiredDir)
+        .scaleInPlace(cfg.maxRunSpeed * speedMultiplier * inputMag);
     } else {
       this.tmpTargetPlanarVel.set(0, 0, 0);
     }
@@ -327,9 +413,11 @@ export class PlayerController {
       this.stretchTimer = Math.max(0, this.stretchTimer - dt);
     }
 
-    if (landed && this.currentVerticalSpeed < 2) {
+    if (landed && impactDownSpeed > 1.5) {
+      this.lastLandingIntensity = landingIntensity;
       this.squashTimer = cfg.landingSquashDuration;
       this.stretchTimer = 0;
+      this.spawnLandingSparks(landingIntensity);
     } else if (this.squashTimer > 0) {
       this.squashTimer = Math.max(0, this.squashTimer - dt);
     }
@@ -340,8 +428,36 @@ export class PlayerController {
     this.polarityBlend += (targetPolarity - this.polarityBlend) * blendT;
     this.model.setGravityPolarity(this.polarityBlend);
 
+    // Subtle sprint lean, strafe bank, air/flip tuck, and light stride swing
+    const poseSpeedRatio = Math.min(1.25, this.currentSpeed / cfg.maxRunSpeed);
+    const isFlipping = Math.abs(this.polarityBlend - targetPolarity) > 0.08;
+    if (poseSpeedRatio > 0.08 && grounded) {
+      this.stridePhase += dt * (4.5 + poseSpeedRatio * 9.5);
+    } else if (!grounded) {
+      this.stridePhase += dt * 3.0;
+    }
+    const targetPitch = grounded
+      ? poseSpeedRatio * 0.24
+      : 0.16 + Math.min(0.22, Math.abs(postUpSpeed) * 0.018) + (isFlipping ? 0.18 : 0);
+    const targetBank = -input.moveX * 0.24 * (0.45 + 0.55 * poseSpeedRatio);
+    const targetTuck = !grounded || isFlipping ? (isFlipping ? 1 : 0.55) : 0;
+    const poseLerp = 1 - Math.exp(-11 * dt);
+    this.visualLeanPitch += (targetPitch - this.visualLeanPitch) * poseLerp;
+    this.visualBankRoll += (targetBank - this.visualBankRoll) * poseLerp;
+    this.visualTuckAmount += (targetTuck - this.visualTuckAmount) * poseLerp;
+    this.model.updatePose(this.stridePhase, poseSpeedRatio, !grounded || isFlipping);
+
+    // Toggle grounded contact ring so solid decks vs. open gaps read instantaneously
+    this.contactRing.setEnabled(grounded);
+    if (grounded) {
+      Color3.LerpToRef(this.trailCyan, this.trailCoral, this.polarityBlend, this.tmpTrailColor);
+      this.contactRingMat.emissiveColor.copyFrom(this.tmpTrailColor);
+      this.contactRingMat.diffuseColor.copyFrom(this.tmpTrailColor);
+    }
+
     this.syncVisualPosition();
     this.updateMotionTrail(dt, grounded);
+    this.updateLandingSparks(dt);
 
     const p = this.rootNode.position;
     const fellOut = bounds
@@ -356,7 +472,7 @@ export class PlayerController {
         Math.abs(p.z) > cfg.fallOutZ ||
         p.x < -cfg.fallOutX;
 
-    return { fellOut, landed, jumped };
+    return { fellOut, landed, jumped, landingIntensity };
   }
 
   private syncVisualPosition(): void {
@@ -371,61 +487,202 @@ export class PlayerController {
       this.rootNode.rotationQuaternion.copyFrom(this.tmpVisualQuat);
     }
 
+    this.visualPivot.rotation.set(
+      this.visualLeanPitch + this.visualTuckAmount * 0.14,
+      0,
+      this.visualBankRoll,
+    );
+
+    const tuckScale = 1 - this.visualTuckAmount * 0.08;
     if (this.squashTimer > 0) {
       const phase = this.squashTimer / M1_CONFIG.player.landingSquashDuration;
-      const s = Math.sin(phase * Math.PI) * M1_CONFIG.player.landingSquashAmount;
-      const scaleY = 1 - s;
-      const scaleXZ = 1 + s * 0.55;
+      const intensityScale = 0.45 + 1.2 * this.lastLandingIntensity;
+      const s = Math.sin(phase * Math.PI) * M1_CONFIG.player.landingSquashAmount * intensityScale;
+      const scaleY = (1 - s) * tuckScale;
+      const scaleXZ = (1 + s * 0.58) * (1 + this.visualTuckAmount * 0.04);
       this.visualPivot.scaling.set(scaleXZ, scaleY, scaleXZ);
       this.visualPivot.position.y = -(this.controller.capsuleHeight * 0.5) * s;
     } else if (this.stretchTimer > 0) {
       const phase = this.stretchTimer / 0.17;
       const s = Math.sin(phase * Math.PI) * 0.22;
-      const scaleY = 1 + s;
-      const scaleXZ = 1 - s * 0.42;
+      const scaleY = (1 + s) * tuckScale;
+      const scaleXZ = (1 - s * 0.42) * (1 + this.visualTuckAmount * 0.04);
       this.visualPivot.scaling.set(scaleXZ, scaleY, scaleXZ);
       this.visualPivot.position.y = (this.controller.capsuleHeight * 0.5) * s * 0.25;
     } else {
-      this.visualPivot.scaling.set(1, 1, 1);
+      this.visualPivot.scaling.set(
+        1 + this.visualTuckAmount * 0.04,
+        tuckScale,
+        1 + this.visualTuckAmount * 0.04,
+      );
       this.visualPivot.position.y = 0;
     }
   }
 
   private updateMotionTrail(dt: number, grounded: boolean): void {
-    const movingFast = this.currentSpeed > 3.2 || !grounded || Math.abs(this.currentVerticalSpeed) > 2.2;
+    const movingFast = this.currentSpeed > 2.4 || !grounded || Math.abs(this.currentVerticalSpeed) > 2.0;
     this.trailSpawnTimer += dt;
-    if (movingFast && this.trailSpawnTimer >= 0.038) {
+    const shifted = this.trailSpawnTimer >= PLAYER_TRAIL_INTERVAL;
+    if (shifted) {
       this.trailSpawnTimer = 0;
-      const dot = this.trailPool[this.trailCursor];
-      this.trailCursor = (this.trailCursor + 1) % this.trailPool.length;
-      dot.active = true;
-      dot.age = 0;
-      dot.life = 0.34;
-      dot.mesh.position.set(
-        this.rootNode.position.x,
-        this.rootNode.position.y - this.currentUp.y * 0.12,
-        this.rootNode.position.z,
-      );
-      Color3.LerpToRef(this.trailCyan, this.trailCoral, this.polarityBlend, this.tmpTrailColor);
-      dot.mat.emissiveColor.copyFrom(this.tmpTrailColor);
-      dot.mat.diffuseColor.copyFrom(this.tmpTrailColor);
-      dot.mat.alpha = 0.45;
-      dot.mesh.scaling.set(1, 1, 1);
-      dot.mesh.setEnabled(true);
+      for (let i = PLAYER_TRAIL_SEGMENTS - 1; i > 0; i--) {
+        this.trailPoints[i].copyFrom(this.trailPoints[i - 1]);
+        this.trailUps[i].copyFrom(this.trailUps[i - 1]);
+      }
     }
 
-    for (const dot of this.trailPool) {
-      if (!dot.active) continue;
-      dot.age += dt;
-      if (dot.age >= dot.life) {
-        dot.active = false;
-        dot.mesh.setEnabled(false);
+    const headX = this.rootNode.position.x - this.currentUp.x * 0.14;
+    const headY = this.rootNode.position.y - this.currentUp.y * 0.14;
+    const headZ = this.rootNode.position.z - this.currentUp.z * 0.14;
+    this.trailPoints[0].set(headX, headY, headZ);
+    this.trailUps[0].copyFrom(this.currentUp);
+
+    const tail = this.trailPoints[PLAYER_TRAIL_SEGMENTS - 1];
+    const spanSq =
+      (headX - tail.x) * (headX - tail.x) +
+      (headY - tail.y) * (headY - tail.y) +
+      (headZ - tail.z) * (headZ - tail.z);
+    if (!movingFast && spanSq < 0.06) {
+      if (this.trailActive) {
+        this.trailActive = false;
+        this.trailRibbon.setEnabled(false);
+      }
+      return;
+    }
+
+    Color3.LerpToRef(this.trailCyan, this.trailCoral, this.polarityBlend, this.tmpTrailColor);
+    this.trailMat.emissiveColor.copyFrom(this.tmpTrailColor);
+    this.trailMat.diffuseColor.copyFrom(this.tmpTrailColor);
+    const targetAlpha = movingFast ? Math.min(0.52, 0.24 + (this.currentSpeed / M1_CONFIG.player.maxRunSpeed) * 0.26) : 0.18;
+    this.trailMat.alpha = targetAlpha;
+
+    // Throttle vertex buffer rebuilds to sample intervals (~31Hz max) to prevent low-end GPU stutter
+    if (!shifted && this.trailActive) {
+      return;
+    }
+
+    for (let i = 0; i < PLAYER_TRAIL_SEGMENTS; i++) {
+      const p = this.trailPoints[i];
+      const next = this.trailPoints[Math.min(PLAYER_TRAIL_SEGMENTS - 1, i + 1)];
+      const prev = this.trailPoints[Math.max(0, i - 1)];
+      this.tmpTrailDir.set(prev.x - next.x, prev.y - next.y, prev.z - next.z);
+      if (this.tmpTrailDir.lengthSquared() < 1e-6) {
+        this.tmpTrailDir.set(0, 0, 1);
+      } else {
+        this.tmpTrailDir.normalize();
+      }
+      Vector3.CrossToRef(this.trailUps[i], this.tmpTrailDir, this.tmpTrailSide);
+      if (this.tmpTrailSide.lengthSquared() < 1e-6) {
+        this.tmpTrailSide.set(1, 0, 0);
+      } else {
+        this.tmpTrailSide.normalize();
+      }
+      const taper = 1 - i / (PLAYER_TRAIL_SEGMENTS - 1);
+      const halfWidth = 0.03 + 0.25 * taper * taper;
+      this.trailLeft[i].set(
+        p.x - this.tmpTrailSide.x * halfWidth,
+        p.y - this.tmpTrailSide.y * halfWidth,
+        p.z - this.tmpTrailSide.z * halfWidth,
+      );
+      this.trailRight[i].set(
+        p.x + this.tmpTrailSide.x * halfWidth,
+        p.y + this.tmpTrailSide.y * halfWidth,
+        p.z + this.tmpTrailSide.z * halfWidth,
+      );
+    }
+
+    MeshBuilder.CreateRibbon('shiftling_trail_ribbon', {
+      pathArray: [this.trailLeft, this.trailRight],
+      instance: this.trailRibbon,
+      sideOrientation: Mesh.DOUBLESIDE,
+    });
+    if (!this.trailActive) {
+      this.trailActive = true;
+      this.trailRibbon.setEnabled(true);
+    }
+  }
+
+  private spawnLandingSparks(intensity: number): void {
+    const count = Math.min(this.sparkPool.length, Math.round(4 + 8 * intensity));
+    if (count <= 0) return;
+
+    Color3.LerpToRef(this.trailCyan, this.trailCoral, this.polarityBlend, this.tmpTrailColor);
+    this.sparkMat.emissiveColor.copyFrom(this.tmpTrailColor);
+    this.sparkMat.diffuseColor.copyFrom(this.tmpTrailColor);
+
+    // Build tangent basis perpendicular to currentUp
+    if (Math.abs(this.currentUp.z) < 0.85) {
+      this.tmpSparkTangentA.set(0, 0, 1);
+    } else {
+      this.tmpSparkTangentA.set(1, 0, 0);
+    }
+    const dotUp = Vector3.Dot(this.tmpSparkTangentA, this.currentUp);
+    this.tmpSparkTangentA.set(
+      this.tmpSparkTangentA.x - this.currentUp.x * dotUp,
+      this.tmpSparkTangentA.y - this.currentUp.y * dotUp,
+      this.tmpSparkTangentA.z - this.currentUp.z * dotUp,
+    );
+    this.tmpSparkTangentA.normalize();
+    Vector3.CrossToRef(this.currentUp, this.tmpSparkTangentA, this.tmpSparkTangentB);
+    this.tmpSparkTangentB.normalize();
+
+    const footOffset = this.controller.capsuleHeight * 0.5 - 0.08;
+    const baseSpeed = 2.6 + 4.4 * intensity;
+    const liftSpeed = 1.6 + 2.8 * intensity;
+
+    for (let i = 0; i < count; i++) {
+      const spark = this.sparkPool[i];
+      const angle = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      const speed = baseSpeed * (0.7 + Math.random() * 0.55);
+
+      const dirX = this.tmpSparkTangentA.x * cosA + this.tmpSparkTangentB.x * sinA;
+      const dirY = this.tmpSparkTangentA.y * cosA + this.tmpSparkTangentB.y * sinA;
+      const dirZ = this.tmpSparkTangentA.z * cosA + this.tmpSparkTangentB.z * sinA;
+
+      spark.mesh.position.set(
+        this.rootNode.position.x - this.currentUp.x * footOffset + dirX * 0.2,
+        this.rootNode.position.y - this.currentUp.y * footOffset + dirY * 0.2,
+        this.rootNode.position.z - this.currentUp.z * footOffset + dirZ * 0.2,
+      );
+      spark.vel.set(
+        dirX * speed + this.currentUp.x * liftSpeed * (0.7 + Math.random() * 0.6),
+        dirY * speed + this.currentUp.y * liftSpeed * (0.7 + Math.random() * 0.6),
+        dirZ * speed + this.currentUp.z * liftSpeed * (0.7 + Math.random() * 0.6),
+      );
+      spark.age = 0;
+      spark.life = 0.2 + 0.16 * intensity;
+      spark.active = true;
+      spark.mesh.scaling.set(1, 1, 1 + intensity * 0.8);
+      this.tmpSparkLook.set(
+        spark.mesh.position.x + spark.vel.x,
+        spark.mesh.position.y + spark.vel.y,
+        spark.mesh.position.z + spark.vel.z,
+      );
+      spark.mesh.lookAt(this.tmpSparkLook);
+      spark.mesh.setEnabled(true);
+    }
+  }
+
+  private updateLandingSparks(dt: number): void {
+    for (const spark of this.sparkPool) {
+      if (!spark.active) continue;
+      spark.age += dt;
+      if (spark.age >= spark.life) {
+        spark.active = false;
+        spark.mesh.setEnabled(false);
         continue;
       }
-      const u = 1 - dot.age / dot.life;
-      const sc = 0.25 + u * 0.85;
-      dot.mesh.scaling.set(sc, sc, sc);
-      dot.mat.alpha = u * u * 0.42;
+      // Pull sparks gently back toward the active floor direction
+      spark.vel.x += this.currentGravityDir.x * 11 * dt;
+      spark.vel.y += this.currentGravityDir.y * 11 * dt;
+      spark.vel.z += this.currentGravityDir.z * 11 * dt;
+      spark.mesh.position.x += spark.vel.x * dt;
+      spark.mesh.position.y += spark.vel.y * dt;
+      spark.mesh.position.z += spark.vel.z * dt;
+      const u = 1 - spark.age / spark.life;
+      spark.mesh.scaling.set(u, u, u * 1.4);
     }
   }
 
@@ -487,14 +744,27 @@ export class PlayerController {
     this.jumpBufferTimer = 0;
     this.squashTimer = 0;
     this.stretchTimer = 0;
+    this.lastLandingIntensity = 0;
     this.polarityBlend = 0;
+    this.visualLeanPitch = 0;
+    this.visualBankRoll = 0;
+    this.visualTuckAmount = 0;
+    this.stridePhase = 0;
+    this.visualPivot.rotation.set(0, 0, 0);
     this.model.setGravityPolarity(0);
+    this.model.updatePose(0, 0, false);
+    this.contactRing.setEnabled(false);
     this.trailSpawnTimer = 0;
-    for (const dot of this.trailPool) {
-      dot.active = false;
-      dot.age = 0;
-      dot.mat.alpha = 0;
-      dot.mesh.setEnabled(false);
+    this.trailActive = false;
+    this.trailRibbon.setEnabled(false);
+    for (let i = 0; i < PLAYER_TRAIL_SEGMENTS; i++) {
+      this.trailPoints[i].copyFrom(this.spawnPosition);
+      this.trailUps[i].set(0, 1, 0);
+    }
+    for (const spark of this.sparkPool) {
+      spark.active = false;
+      spark.age = 0;
+      spark.mesh.setEnabled(false);
     }
     this.currentSpeed = 0;
     this.currentVerticalSpeed = 0;
@@ -507,11 +777,11 @@ export class PlayerController {
 
   public dispose(): void {
     this.controller.dispose();
-    for (const dot of this.trailPool) {
-      dot.mesh.dispose();
-      dot.mat.dispose();
+    this.trailRibbon.dispose();
+    for (const spark of this.sparkPool) {
+      spark.mesh.dispose();
     }
-    this.trailPool.length = 0;
+    this.sparkPool.length = 0;
     this.rootNode.dispose(false, true);
     for (const mat of this.materials) {
       mat.dispose();

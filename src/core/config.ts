@@ -67,9 +67,10 @@ export const M1_CONFIG = {
 
 export const M2_CONFIG = {
   flip: {
-    warningSeconds: 1.0,
-    transitionSeconds: 0.75,
-    stabilizeSeconds: 0.35,
+    warningSeconds: 0.45,
+    transitionSeconds: 0.42,
+    stabilizeSeconds: 0.18,
+    hitstopSeconds: 0.055,
     /** Dot product threshold (~30° steps, 3 rebuilds per 90° flip) reducing WASM shape churn while preserving intermediate collision orientation. */
     capsuleSwapDotThreshold: 0.86,
   },

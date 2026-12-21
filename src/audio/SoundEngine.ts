@@ -7,6 +7,9 @@ const MUTE_STORAGE_KEY = 'flipshift_audio_muted';
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private windSource: AudioBufferSourceNode | null = null;
+  private windFilter: BiquadFilterNode | null = null;
+  private windGain: GainNode | null = null;
   private muted: boolean;
 
   constructor() {
@@ -27,6 +30,9 @@ export class SoundEngine {
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
+    if (muted && this.windGain && this.ctx) {
+      this.windGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.04);
+    }
     try {
       window.localStorage.setItem(MUTE_STORAGE_KEY, muted ? '1' : '0');
     } catch {
@@ -101,23 +107,104 @@ export class SoundEngine {
     osc.stop(now + 0.14);
   }
 
-  /** Soft low thump on landing. */
-  public playLand(): void {
+  /** Velocity-scaled thump + surface scuff on landing. */
+  public playLand(intensity = 0.6): void {
     const ctx = this.ready();
     if (!ctx) return;
+    const clamped = Math.max(0.08, Math.min(1, intensity));
     const now = ctx.currentTime;
+
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(125, now);
-    osc.frequency.exponentialRampToValueAtTime(48, now + 0.09);
+    osc.frequency.setValueAtTime(105 + 48 * clamped, now);
+    osc.frequency.exponentialRampToValueAtTime(38 + 14 * (1 - clamped), now + 0.08 + 0.06 * clamped);
     gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(0.1, now + 0.008);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+    gain.gain.linearRampToValueAtTime(0.045 + 0.135 * clamped, now + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09 + 0.07 * clamped);
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start(now);
-    osc.stop(now + 0.11);
+    osc.stop(now + 0.18);
+
+    if (this.noiseBuffer && clamped > 0.2) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(420 + 780 * clamped, now);
+      const nGain = ctx.createGain();
+      nGain.gain.setValueAtTime(0.001, now);
+      nGain.gain.linearRampToValueAtTime(0.055 * clamped, now + 0.006);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.06 + 0.06 * clamped);
+      src.connect(filter);
+      filter.connect(nGain);
+      nGain.connect(ctx.destination);
+      src.start(now);
+      src.stop(now + 0.14);
+    }
+  }
+
+  /** Subtle filtered tap for grounded sprint footsteps. */
+  public playFootstep(speedRatio: number): void {
+    const ctx = this.ready();
+    if (!ctx || !this.noiseBuffer) return;
+    const now = ctx.currentTime;
+    const clamped = Math.max(0.25, Math.min(1, speedRatio));
+    const jitter = 0.9 + Math.random() * 0.2;
+
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.setValueAtTime(2.2, now);
+    filter.frequency.setValueAtTime(340 * jitter + 140 * clamped, now);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.028 * clamped, now + 0.005);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.048);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(now);
+    src.stop(now + 0.055);
+  }
+
+  /** Subtle continuous rush of air that fades in only near sprint speed. */
+  public updateSprintWind(speedRatio: number, active: boolean): void {
+    if (!active || this.muted) {
+      if (this.windGain && this.ctx) {
+        this.windGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.08);
+      }
+      return;
+    }
+    const ctx = this.ready();
+    if (!ctx || !this.noiseBuffer) return;
+
+    if (!this.windSource) {
+      const src = ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      src.loop = true;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.Q.setValueAtTime(1.1, ctx.currentTime);
+      filter.frequency.setValueAtTime(480, ctx.currentTime);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0, ctx.currentTime);
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      src.start();
+      this.windSource = src;
+      this.windFilter = filter;
+      this.windGain = gain;
+    }
+
+    const norm = Math.max(0, Math.min(1, (speedRatio - 0.45) / 0.55));
+    const targetGain = norm * norm * 0.045;
+    const targetFreq = 380 + norm * 920;
+    this.windGain!.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.09);
+    this.windFilter!.frequency.setTargetAtTime(targetFreq, ctx.currentTime, 0.09);
   }
 
   /** Dramatic filtered noise whoosh + sub gravity bend on world flip. */
@@ -246,7 +333,82 @@ export class SoundEngine {
     });
   }
 
+  /** Crisp two-note cue when passing a rival or being passed. */
+  public playOvertake(passed: boolean): void {
+    const ctx = this.ready();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const notes = passed ? [587.33, 880.0] : [415.3, 293.66];
+    notes.forEach((freq, i) => {
+      const start = now + i * 0.06;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = passed ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(passed ? 0.09 : 0.065, start + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.14);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.15);
+    });
+  }
+
+  /** Short checkpoint chime when crossing a sector split gate. */
+  public playSectorSplit(ahead: boolean): void {
+    const ctx = this.ready();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(ahead ? 740 : 420, now);
+    osc.frequency.exponentialRampToValueAtTime(ahead ? 987.77 : 340, now + 0.1);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(ahead ? 0.075 : 0.055, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.17);
+  }
+
+  /** Subtle rising air whoosh when entering a rival's slipstream draft. */
+  public playSlipstreamEnter(): void {
+    const ctx = this.ready();
+    if (!ctx || !this.noiseBuffer) return;
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.Q.setValueAtTime(2.8, now);
+    filter.frequency.setValueAtTime(420, now);
+    filter.frequency.exponentialRampToValueAtTime(1450, now + 0.18);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.065, now + 0.04);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(now);
+    src.stop(now + 0.24);
+  }
+
   public dispose(): void {
+    if (this.windSource) {
+      try {
+        this.windSource.stop();
+      } catch {
+        // Already stopped
+      }
+      this.windSource.disconnect();
+      this.windSource = null;
+      this.windFilter = null;
+      this.windGain = null;
+    }
     if (this.ctx) {
       void this.ctx.close().catch(() => {});
       this.ctx = null;

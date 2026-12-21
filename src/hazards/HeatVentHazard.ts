@@ -46,7 +46,8 @@ export class HeatVentHazard {
   private readonly warningSeconds: number;
   private readonly activeSeconds: number;
   private readonly cycleSeconds: number;
-  private readonly phaseOffsetSeconds: number;
+  private readonly basePhaseOffsetSeconds: number;
+  private dynamicPhaseOffsetSeconds = 0;
   private readonly pushSpeed: number;
   private readonly volumeCenter: Vector3;
   private readonly onErupt?: (center: Vector3) => void;
@@ -59,7 +60,8 @@ export class HeatVentHazard {
     this.warningSeconds = options.warningSeconds ?? MELTDOWN_CONFIG.heatVent.warningSeconds;
     this.activeSeconds = options.activeSeconds ?? MELTDOWN_CONFIG.heatVent.activeSeconds;
     this.cycleSeconds = this.idleSeconds + this.warningSeconds + this.activeSeconds;
-    this.phaseOffsetSeconds = ((options.phaseOffsetSeconds % this.cycleSeconds) + this.cycleSeconds) % this.cycleSeconds;
+    this.basePhaseOffsetSeconds =
+      ((options.phaseOffsetSeconds % this.cycleSeconds) + this.cycleSeconds) % this.cycleSeconds;
     this.pushSpeed = options.pushSpeed ?? MELTDOWN_CONFIG.heatVent.pushSpeed;
     this.volumeCenter = new Vector3(
       options.volumeCenter.x,
@@ -205,7 +207,8 @@ export class HeatVentHazard {
 
   private evaluatePhase(simTime: number): void {
     const prevPhase = this.phase;
-    const t = (simTime + this.phaseOffsetSeconds) % this.cycleSeconds;
+    const totalOffset = this.basePhaseOffsetSeconds + this.dynamicPhaseOffsetSeconds;
+    const t = (((simTime + totalOffset) % this.cycleSeconds) + this.cycleSeconds) % this.cycleSeconds;
     if (t < this.idleSeconds) {
       this.phase = 'idle';
       this.nozzleMat.diffuseColor.set(0.11, 0.14, 0.2);
@@ -242,8 +245,9 @@ export class HeatVentHazard {
     }
   }
 
-  public reset(): void {
+  public reset(randomizePhase = false): void {
     this.elapsed = 0;
+    this.dynamicPhaseOffsetSeconds = randomizePhase ? Math.random() * this.cycleSeconds : 0;
     this.evaluatePhase(0);
   }
 

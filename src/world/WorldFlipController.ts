@@ -18,6 +18,7 @@ export class WorldFlipController {
   private activeAxis: GravityAxisId = '-Y';
   private targetAxis: GravityAxisId = '+X';
   private phaseTimer = 0;
+  private hitstopTimer = 0;
 
   private readonly startUp = new Vector3(0, 1, 0);
   private readonly targetUp = new Vector3(0, 1, 0);
@@ -91,6 +92,10 @@ export class WorldFlipController {
     return this.phase === 'transitioning';
   }
 
+  public isInHitstop(): boolean {
+    return this.hitstopTimer > 0;
+  }
+
   public canTrigger(): boolean {
     return this.phase === 'idle';
   }
@@ -125,9 +130,18 @@ export class WorldFlipController {
   /**
    * Returns true on the exact tick when gravity finishes transitioning/snaps to target.
    */
-  public step(dt: number): { gravityChanged: boolean; snappedToTarget: boolean } {
+  public step(dt: number): {
+    gravityChanged: boolean;
+    snappedToTarget: boolean;
+    inHitstop: boolean;
+  } {
+    if (this.hitstopTimer > 0) {
+      this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
+      return { gravityChanged: false, snappedToTarget: false, inHitstop: true };
+    }
+
     if (this.phase === 'idle') {
-      return { gravityChanged: false, snappedToTarget: false };
+      return { gravityChanged: false, snappedToTarget: false, inHitstop: false };
     }
 
     this.phaseTimer += dt;
@@ -136,8 +150,9 @@ export class WorldFlipController {
       if (this.phaseTimer >= M2_CONFIG.flip.warningSeconds) {
         this.phase = 'transitioning';
         this.phaseTimer = 0;
+        this.hitstopTimer = M2_CONFIG.flip.hitstopSeconds;
       }
-      return { gravityChanged: false, snappedToTarget: false };
+      return { gravityChanged: false, snappedToTarget: false, inHitstop: false };
     }
 
     if (this.phase === 'transitioning') {
@@ -160,10 +175,10 @@ export class WorldFlipController {
         this.activeAxis = this.targetAxis;
         this.phase = 'stabilizing';
         this.phaseTimer = 0;
-        return { gravityChanged: true, snappedToTarget: true };
+        return { gravityChanged: true, snappedToTarget: true, inHitstop: false };
       }
 
-      return { gravityChanged: true, snappedToTarget: false };
+      return { gravityChanged: true, snappedToTarget: false, inHitstop: false };
     }
 
     if (this.phase === 'stabilizing') {
@@ -171,10 +186,10 @@ export class WorldFlipController {
         this.phase = 'idle';
         this.phaseTimer = 0;
       }
-      return { gravityChanged: false, snappedToTarget: false };
+      return { gravityChanged: false, snappedToTarget: false, inHitstop: false };
     }
 
-    return { gravityChanged: false, snappedToTarget: false };
+    return { gravityChanged: false, snappedToTarget: false, inHitstop: false };
   }
 
   public reset(): void {
@@ -182,6 +197,7 @@ export class WorldFlipController {
     this.activeAxis = '-Y';
     this.targetAxis = '+X';
     this.phaseTimer = 0;
+    this.hitstopTimer = 0;
     this.startUp.set(0, 1, 0);
     this.targetUp.set(0, 1, 0);
     this.currentUp.set(0, 1, 0);

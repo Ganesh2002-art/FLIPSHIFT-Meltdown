@@ -17,12 +17,25 @@ import { SoundEngine } from '../audio/SoundEngine';
 import { CameraController } from '../camera/CameraController';
 import { M1_CONFIG, MELTDOWN_CONFIG } from '../core/config';
 import { checkWebAssemblySimd } from '../core/simd';
-import type { FlipPhase, GamePhase, GravityAxisId, HudSnapshot, RotatingPhase } from '../core/types';
+import type {
+  FlipPhase,
+  GamePhase,
+  GravityAxisId,
+  HudSnapshot,
+  OvertakeCueSnapshot,
+  RotatingPhase,
+  SectorSplitSnapshot,
+} from '../core/types';
 import { InputManager } from '../input/InputManager';
 import { MeltdownLevel } from '../levels/meltdown/MeltdownLevel';
 import { HavokCharacterController } from '../player/HavokCharacterController';
 import { PlayerController } from '../player/PlayerController';
-import { computeMedalAndPercentile, GhostRacers } from '../world/GhostRacers';
+import {
+  computeMedalAndPercentile,
+  GhostRacers,
+  type PersonalBestSample,
+  SECTOR_CHECKPOINTS,
+} from '../world/GhostRacers';
 import { WorldFlipController } from '../world/WorldFlipController';
 import { DemoPilot } from './DemoPilot';
 
@@ -80,6 +93,22 @@ export class GameApp {
 
   private accumulator = 0;
   private pendingJumpPressed = false;
+  private footstepTimer = 0;
+  private pbSampleTimer = 0;
+  private runSamples: PersonalBestSample[] = [];
+  private runSectorTimes: number[] = [];
+  private nextSectorIndex = 0;
+  private sectorSplit: SectorSplitSnapshot | null = null;
+  private sectorSplitTimer = 0;
+  private overtakeCue: OvertakeCueSnapshot | null = null;
+  private overtakeCueTimer = 0;
+  private prevAheadIds: Map<string, string> = new Map();
+  private slipstreamTimer = 0;
+  private slipstreamRival: string | null = null;
+  private wasSlipstreaming = false;
+  private speedBoostTimer = 0;
+  private meltdownWallDistance = 99;
+  private newPb = false;
   private lastFrameTimeMs = 0;
   private lastHudPublishMs = 0;
   private viewportWidth = 0;
@@ -186,6 +215,7 @@ export class GameApp {
         },
       });
       this.ghostRacers = new GhostRacers(this.scene);
+      this.ghostRacers.setTagsVisible(false);
 
       const spawn = MELTDOWN_CONFIG.spawnPosition;
       const charController = new HavokCharacterController(
@@ -214,7 +244,6 @@ export class GameApp {
         onStart: () => {
           if (this.phase === 'menu') this.beginPlay();
         },
-        onTriggerFlip: () => this.triggerGravityFlip(),
         onTriggerRotate: () => this.triggerPlatformRotation(),
       });
 
@@ -373,6 +402,13 @@ export class GameApp {
           this.level?.applyPolarityAxis(this.worldFlip.getActiveAxis());
         }
 
+        // Crisp micro-hitstop freeze frame right as gravity flip ignites
+        if (flipResult.inHitstop) {
+          this.accumulator -= fixedStep;
+          steps++;
+          continue;
+        }
+
         // 3. Step Meltdown level hazards, rotating platforms, and authored triggers
         if (this.level) {
           this.player.getPosition(this.tmpPlayerPos);
@@ -394,6 +430,16 @@ export class GameApp {
           this.crumblingActiveCount = levelRes.crumblingActiveCount;
           this.heatVentActiveCount = levelRes.heatVentActiveCount;
           this.ridingRotatingPlatform = levelRes.carry.isRiding;
+          this.meltdownWallDistance = Math.max(0, this.tmpPlayerPos.z - levelRes.meltdownWallZ);
+
+          if (levelRes.speedBoostTriggered) {
+            this.speedBoostTimer = 1.05;
+            if (!this.demoActive) {
+              this.sound.playSlipstreamEnter();
+            }
+          } else {
+            this.speedBoostTimer = Math.max(0, this.speedBoostTimer - fixedStep);
+          }
 
           if (levelRes.requestedFlipAxis) {
             if (!this.worldFlip.triggerFlip(levelRes.requestedFlipAxis)) {
@@ -418,10 +464,42 @@ export class GameApp {
             this.player.applyExternalPush(levelRes.pushDelta);
           }
 
+          if (levelRes.meltdownCaught && !this.demoActive) {
+            this.phase = 'failed';
+            this.demoActive = false;
+            this.lastFallReason = 'Overtaken by Meltdown Wall';
+            this.sound.updateSprintWind(0, false);
+            this.sound.playVentBlast();
+            this.inputManager.clearHeldInputs();
+            this.pendingJumpPressed = false;
+            this.accumulator = 0;
+            this.publishHud(true);
+            break;
+          }
+
           if (levelRes.exitReached) {
             this.phase = 'completed';
+            const wasDemo = this.demoActive;
             this.demoActive = false;
             this.completionSeconds = this.elapsedSeconds;
+            this.sound.updateSprintWind(0, false);
+            if (!wasDemo && this.ghostRacers) {
+              this.player.getPosition(this.tmpPlayerPos);
+              this.runSamples.push({
+                t: this.elapsedSeconds,
+                x: this.tmpPlayerPos.x,
+                y: this.tmpPlayerPos.y,
+                z: this.tmpPlayerPos.z,
+                flipped: this.worldFlip.getActiveAxis() === '+X' ? 1 : 0,
+              });
+              this.newPb = this.ghostRacers.savePersonalBestIfFaster(
+                this.elapsedSeconds,
+                this.runSamples,
+                this.runSectorTimes,
+              );
+            } else {
+              this.newPb = false;
+            }
             this.sound.playWinChime();
             this.inputManager.clearHeldInputs();
             this.pendingJumpPressed = false;
@@ -465,6 +543,10 @@ export class GameApp {
               : { ...input, jumpPressed: stepJumpPressed, lookDeltaX: 0, lookDeltaY: 0, zoomDelta: 0 };
         }
 
+        const speedMultiplier = Math.min(
+          1.55,
+          (this.slipstreamTimer > 0 ? 1.18 : 1.0) * (this.speedBoostTimer > 0 ? 1.42 : 1.0),
+        );
         const result = this.player.step(
           fixedStep,
           stepInput,
@@ -473,11 +555,17 @@ export class GameApp {
           this.tmpWorldUp,
           flipResult.snappedToTarget,
           MELTDOWN_CONFIG.bounds,
+          speedMultiplier,
         );
         if (result.jumped) {
           this.sound.playJump();
-        } else if (result.landed && !this.demoActive) {
-          this.sound.playLand();
+          this.footstepTimer = 0.14;
+        } else if (result.landed && result.landingIntensity > 0) {
+          this.cameraController.triggerLandingShake(result.landingIntensity);
+          if (!this.demoActive) {
+            this.sound.playLand(result.landingIntensity);
+          }
+          this.footstepTimer = 0.18;
         }
         this.accumulator -= fixedStep;
         steps++;
@@ -486,6 +574,7 @@ export class GameApp {
           this.phase = 'failed';
           this.demoActive = false;
           this.lastFallReason = 'Fell out of bounds';
+          this.sound.updateSprintWind(0, false);
           this.inputManager.clearHeldInputs();
           this.pendingJumpPressed = false;
           this.accumulator = 0;
@@ -494,10 +583,129 @@ export class GameApp {
         }
       }
 
-      // 5. Update global AI ghost racers & smooth quaternion camera
-      this.ghostRacers?.update(this.elapsedSeconds);
-      this.worldFlip.getUpQuaternion(this.tmpUpQuat);
+      // 5. Subtle sprint footstep & wind audio cues
+      const playerSpeed = this.player.getSpeed();
+      const speedRatio = Math.min(1.25, playerSpeed / M1_CONFIG.player.maxRunSpeed);
+      if (
+        this.phase === 'playing' &&
+        !this.demoActive &&
+        !this.worldFlip.isInHitstop() &&
+        this.player.getSupportState() === 'grounded' &&
+        playerSpeed > 1.8
+      ) {
+        this.footstepTimer -= clampedDt;
+        if (this.footstepTimer <= 0) {
+          this.sound.playFootstep(speedRatio);
+          this.footstepTimer = Math.max(0.22, 0.36 - speedRatio * 0.12);
+        }
+      } else {
+        this.footstepTimer = Math.min(this.footstepTimer, 0.08);
+      }
+      this.sound.updateSprintWind(
+        speedRatio,
+        this.phase === 'playing' && !this.demoActive && !this.worldFlip.isInHitstop(),
+      );
+
+      // 6. Update global AI ghost racers, sector splits, overtake cues, slipstream draft & PB samples
       this.player.getPosition(this.tmpPlayerPos);
+      this.ghostRacers?.update(
+        this.elapsedSeconds,
+        this.tmpPlayerPos,
+        this.cameraController.camera.position,
+      );
+
+      if (this.sectorSplitTimer > 0) {
+        this.sectorSplitTimer = Math.max(0, this.sectorSplitTimer - clampedDt);
+        if (this.sectorSplitTimer === 0) this.sectorSplit = null;
+      }
+      if (this.overtakeCueTimer > 0) {
+        this.overtakeCueTimer = Math.max(0, this.overtakeCueTimer - clampedDt);
+        if (this.overtakeCueTimer === 0) this.overtakeCue = null;
+      }
+
+      if (this.ghostRacers && !this.demoActive) {
+        // Record compact PB samples every 0.25s
+        this.pbSampleTimer += clampedDt;
+        if (this.pbSampleTimer >= 0.25 && this.runSamples.length < 480) {
+          this.pbSampleTimer = 0;
+          this.runSamples.push({
+            t: this.elapsedSeconds,
+            x: this.tmpPlayerPos.x,
+            y: this.tmpPlayerPos.y,
+            z: this.tmpPlayerPos.z,
+            flipped: this.worldFlip.getActiveAxis() === '+X' ? 1 : 0,
+          });
+        }
+
+        // Checkpoint sector split delta vs PB (when active) or leading rival Kira
+        while (
+          this.nextSectorIndex < SECTOR_CHECKPOINTS.length &&
+          this.tmpPlayerPos.z >= SECTOR_CHECKPOINTS[this.nextSectorIndex]
+        ) {
+          const idx = this.nextSectorIndex;
+          const cpZ = SECTOR_CHECKPOINTS[idx];
+          this.runSectorTimes[idx] = this.elapsedSeconds;
+          const ref = this.ghostRacers.getReferenceTimeAtSector(idx, cpZ);
+          const delta = this.elapsedSeconds - ref.time;
+          const ahead = delta <= 0;
+          this.sectorSplit = {
+            sectorLabel: `S${idx + 1}`,
+            deltaSeconds: delta,
+            referenceLabel: ref.label,
+            ahead,
+          };
+          this.sectorSplitTimer = 2.4;
+          this.sound.playSectorSplit(ahead);
+          this.nextSectorIndex++;
+        }
+
+        // Crisp overtake cue when passing or being passed (after brief spawn grace)
+        const aheadNow = this.ghostRacers.getAheadRacers(this.tmpPlayerPos.z);
+        if (this.elapsedSeconds > 0.85) {
+          for (const [id, name] of this.prevAheadIds) {
+            if (!aheadNow.has(id)) {
+              this.overtakeCue = { rivalName: name, passed: true };
+              this.overtakeCueTimer = 1.85;
+              this.sound.playOvertake(true);
+              break;
+            }
+          }
+          if (this.overtakeCueTimer < 1.8) {
+            for (const [id, name] of aheadNow) {
+              if (!this.prevAheadIds.has(id)) {
+                this.overtakeCue = { rivalName: name, passed: false };
+                this.overtakeCueTimer = 1.85;
+                this.sound.playOvertake(false);
+                break;
+              }
+            }
+          }
+        }
+        this.prevAheadIds = aheadNow;
+
+        // Slipstream draft boost when trailing directly behind a rival's trail
+        const draftTarget = playerSpeed > 3.2 ? this.ghostRacers.findSlipstreamTarget(this.tmpPlayerPos) : null;
+        if (draftTarget) {
+          this.slipstreamTimer = 0.65;
+          this.slipstreamRival = draftTarget;
+          if (!this.wasSlipstreaming) {
+            this.sound.playSlipstreamEnter();
+          }
+          this.wasSlipstreaming = true;
+        } else {
+          this.slipstreamTimer = Math.max(0, this.slipstreamTimer - clampedDt);
+          if (this.slipstreamTimer === 0) {
+            this.slipstreamRival = null;
+            this.wasSlipstreaming = false;
+          }
+        }
+      } else {
+        this.slipstreamTimer = 0;
+        this.slipstreamRival = null;
+        this.wasSlipstreaming = false;
+      }
+
+      this.worldFlip.getUpQuaternion(this.tmpUpQuat);
       this.player.getMoveWorldDirection(this.tmpMoveDir);
       this.cameraController.update(
         clampedDt,
@@ -507,8 +715,10 @@ export class GameApp {
         cameraInput,
         this.tmpUpQuat,
         this.worldFlip.isTransitioning(),
+        playerSpeed,
       );
     } else if (this.phase === 'menu' || this.phase === 'failed' || this.phase === 'completed') {
+      this.sound.updateSprintWind(0, false);
       this.worldFlip.getUpQuaternion(this.tmpUpQuat);
       this.player.getPosition(this.tmpPlayerPos);
       this.player.getMoveWorldDirection(this.tmpMoveDir);
@@ -526,7 +736,10 @@ export class GameApp {
         },
         this.tmpUpQuat,
         true,
+        0,
       );
+    } else {
+      this.sound.updateSprintWind(0, false);
     }
 
     this.scene.render();
@@ -555,7 +768,16 @@ export class GameApp {
     const cubePos = this.level?.getLooseCubePosition() ?? Vector3.ZeroReadOnly;
     const rankInfo = this.ghostRacers
       ? this.ghostRacers.getStandings(this.tmpPlayerPos.z)
-      : { standings: [], playerRank: 1 };
+      : { standings: [], playerRank: 1, totalRacers: 4 };
+    const ghostMarkers =
+      this.phase === 'playing' && this.ghostRacers && this.cameraController
+        ? this.ghostRacers.getOffscreenMarkers(
+            this.cameraController.camera,
+            this.tmpPlayerPos,
+            this.viewportWidth,
+            this.viewportHeight,
+          )
+        : [];
     const finalTime = this.completionSeconds ?? this.elapsedSeconds;
     const { medal, worldPercentile } = computeMedalAndPercentile(finalTime);
 
@@ -621,13 +843,31 @@ export class GameApp {
       medal,
       worldPercentile,
       playerRank: rankInfo.playerRank,
+      totalRacers: rankInfo.totalRacers,
       ghostStandings: rankInfo.standings,
+      ghostMarkers,
+      sectorSplit: this.sectorSplit,
+      overtakeCue: this.overtakeCue,
+      slipstreamActive: this.slipstreamTimer > 0,
+      slipstreamRival: this.slipstreamRival,
+      speedBoostActive: this.speedBoostTimer > 0,
+      meltdownWallDistance: this.meltdownWallDistance,
+      pbSeconds: this.ghostRacers ? this.ghostRacers.getPbSeconds() : null,
+      pbGhostEnabled: this.ghostRacers ? this.ghostRacers.isPbGhostEnabled() : true,
+      newPb: this.newPb,
     });
   }
 
   public toggleMute(): void {
     this.sound.unlock();
     this.sound.toggleMute();
+    this.publishHud(true);
+  }
+
+  public togglePbGhost(): void {
+    if (!this.ghostRacers) return;
+    this.ghostRacers.setPbGhostEnabled(!this.ghostRacers.isPbGhostEnabled());
+    this.prevAheadIds.clear();
     this.publishHud(true);
   }
 
@@ -706,7 +946,7 @@ export class GameApp {
         );
       }
 
-      this.resetSimulationState();
+      this.resetSimulationState(false);
 
       this.player.getPosition(this.tmpPlayerPos);
       this.player.getVelocity(this.tmpPlayerVel);
@@ -721,12 +961,12 @@ export class GameApp {
     this.publishHud(true);
   }
 
-  private resetSimulationState(): void {
+  private resetSimulationState(randomizeHazards = true): void {
     this.worldFlip.reset();
     this.prevFlipPhase = 'idle';
     this.pendingFlipAxis = null;
     this.havokPlugin?.setGravity(new Vector3(0, M1_CONFIG.physics.gravityY, 0));
-    this.level?.reset();
+    this.level?.reset(randomizeHazards);
     this.ghostRacers?.reset();
     this.player?.reset();
     if (this.player && this.cameraController) {
@@ -744,12 +984,30 @@ export class GameApp {
     this.heatVentActiveCount = 0;
     this.accumulator = 0;
     this.pendingJumpPressed = false;
+    this.footstepTimer = 0;
+    this.pbSampleTimer = 0;
+    this.runSamples = [];
+    this.runSectorTimes = [];
+    this.nextSectorIndex = 0;
+    this.sectorSplit = null;
+    this.sectorSplitTimer = 0;
+    this.overtakeCue = null;
+    this.overtakeCueTimer = 0;
+    this.prevAheadIds = this.ghostRacers ? this.ghostRacers.getAheadRacers(0) : new Map();
+    this.slipstreamTimer = 0;
+    this.slipstreamRival = null;
+    this.wasSlipstreaming = false;
+    this.speedBoostTimer = 0;
+    this.meltdownWallDistance = 99;
+    this.newPb = false;
+    this.sound.updateSprintWind(0, false);
     this.demoPilot.reset();
   }
 
   public beginPlay(): void {
     if (this.phase !== 'menu' && this.phase !== 'paused') return;
     this.demoActive = false;
+    this.ghostRacers?.setTagsVisible(true);
     this.phase = 'playing';
     this.lastFrameTimeMs = performance.now();
     this.accumulator = 0;
@@ -766,6 +1024,7 @@ export class GameApp {
     this.resetSimulationState();
     this.demoPilot.reset();
     this.demoActive = true;
+    this.ghostRacers?.setTagsVisible(true);
     this.elapsedSeconds = 0;
     this.completionSeconds = null;
     this.lastFallReason = null;
@@ -787,6 +1046,7 @@ export class GameApp {
     if (this.phase !== 'playing') return;
     this.phase = 'paused';
     this.pendingJumpPressed = false;
+    this.sound.updateSprintWind(0, false);
     this.inputManager?.clearHeldInputs();
     this.publishHud(true);
   }
@@ -816,6 +1076,7 @@ export class GameApp {
     this.demoActive = false;
     this.inputManager.clearHeldInputs();
     this.resetSimulationState();
+    this.ghostRacers?.setTagsVisible(true);
 
     this.elapsedSeconds = 0;
     this.completionSeconds = null;

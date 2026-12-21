@@ -4,13 +4,12 @@ export interface InputActionCallbacks {
   onTogglePause: () => void;
   onRetry: () => void;
   onStart?: () => void;
-  onTriggerFlip?: () => void;
   onTriggerRotate?: () => void;
 }
 
 /**
  * Unified input layer combining:
- * - Desktop keyboard (WASD / Arrow keys, Space jump, F gravity flip, G rotate platform, R retry, P/Esc pause)
+ * - Desktop keyboard (WASD / Arrow keys, Space jump, G rotate platform, R retry, P pause)
  * - Desktop mouse (left/right drag to orbit smoothly without pointer lock, wheel to zoom)
  * - Mobile touch (virtual joystick + jump button via imperative setters, plus right-side canvas drag look)
  */
@@ -59,18 +58,13 @@ export class InputManager {
       return;
     }
 
-    if (code === 'Escape' || code === 'KeyP') {
+    if (code === 'KeyP') {
       this.callbacks.onTogglePause();
       return;
     }
 
     if (code === 'KeyR') {
       this.callbacks.onRetry();
-      return;
-    }
-
-    if (code === 'KeyF' && this.callbacks.onTriggerFlip) {
-      this.callbacks.onTriggerFlip();
       return;
     }
 

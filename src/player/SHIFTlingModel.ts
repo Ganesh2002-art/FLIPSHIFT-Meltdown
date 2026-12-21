@@ -10,6 +10,7 @@ export interface SHIFTlingModelResult {
   materials: StandardMaterial[];
   meshes: AbstractMesh[];
   setGravityPolarity: (blend: number) => void;
+  updatePose: (stridePhase: number, speedRatio: number, airborne: boolean) => void;
 }
 
 /**
@@ -26,6 +27,9 @@ export function buildSHIFTlingModel(scene: Scene, parent: TransformNode): SHIFTl
 
   const materials: StandardMaterial[] = [];
   const meshes: AbstractMesh[] = [];
+  const earPivots: Array<{ node: TransformNode; side: number }> = [];
+  const armPivots: Array<{ node: TransformNode; side: number }> = [];
+  const legPivots: Array<{ node: TransformNode; side: number }> = [];
 
   const registerMesh = (mesh: AbstractMesh, mat: StandardMaterial, receiveShadows = true): AbstractMesh => {
     mesh.material = mat;
@@ -142,6 +146,7 @@ export function buildSHIFTlingModel(scene: Scene, parent: TransformNode): SHIFTl
     earPivot.parent = root;
     earPivot.position.set(side * 0.24, 0.61, -0.02);
     earPivot.rotation.set(-0.18, 0, -side * 0.42);
+    earPivots.push({ node: earPivot, side });
 
     const earStem = registerMesh(
       MeshBuilder.CreateCapsule(
@@ -354,6 +359,7 @@ export function buildSHIFTlingModel(scene: Scene, parent: TransformNode): SHIFTl
     shoulderPivot.position.set(side * 0.39, 0.03, 0.02);
     // Positive Z rotation for +X right arm tilts -Y outward away from rounded torso
     shoulderPivot.rotation.set(0.08, 0, side * 0.42);
+    armPivots.push({ node: shoulderPivot, side });
 
     const shoulderCap = registerMesh(
       MeshBuilder.CreateSphere(
@@ -423,6 +429,7 @@ export function buildSHIFTlingModel(scene: Scene, parent: TransformNode): SHIFTl
     const hipPivot = new TransformNode(`shiftling_leg_${label}_hip`, scene);
     hipPivot.parent = root;
     hipPivot.position.set(side * 0.185, -0.45, 0);
+    legPivots.push({ node: hipPivot, side });
 
     const leg = registerMesh(
       MeshBuilder.CreateCylinder(
@@ -483,8 +490,24 @@ export function buildSHIFTlingModel(scene: Scene, parent: TransformNode): SHIFTl
     sole.position.set(0, -0.4375, 0.055);
   }
 
+  const updatePose = (stridePhase: number, speedRatio: number, airborne: boolean): void => {
+    const clampedSpeed = Math.max(0, Math.min(1.25, speedRatio));
+    const swing = Math.sin(stridePhase);
+    for (const { node, side } of legPivots) {
+      node.rotation.x = airborne ? side * 0.28 : swing * side * 0.56 * clampedSpeed;
+    }
+    for (const { node, side } of armPivots) {
+      node.rotation.x = airborne ? -0.35 : 0.08 - swing * side * 0.5 * clampedSpeed;
+      node.rotation.z = side * (airborne ? 0.62 : 0.42 + clampedSpeed * 0.08);
+    }
+    for (const { node, side } of earPivots) {
+      node.rotation.x = -0.18 - clampedSpeed * 0.34 - (airborne ? 0.18 : 0);
+      node.rotation.z = -side * (0.42 + clampedSpeed * 0.08);
+    }
+  };
+
   // Ensure initial local matrices compute cleanly for bounding/shadow checks
   root.computeWorldMatrix(true);
 
-  return { root, materials, meshes, setGravityPolarity };
+  return { root, materials, meshes, setGravityPolarity, updatePose };
 }
